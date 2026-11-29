@@ -1,6 +1,6 @@
 {
   "name": "opencode-live-compact",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "Deterministic incremental context compaction for OpenCode V2",
   "license": "MIT",
   "keywords": [
@@ -30,6 +30,10 @@
     "./server": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./tui": {
+      "types": "./dist/tui.d.ts",
+      "import": "./dist/tui.js"
     }
   },
   "files": [
@@ -39,7 +43,8 @@
     "README.zh-CN.md",
     "docs/architecture.md",
     "docs/assets/benchmarks-en.svg",
-    "docs/assets/benchmarks-zh-CN.svg"
+    "docs/assets/benchmarks-zh-CN.svg",
+    "docs/assets/terminal-demo.gif"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
@@ -57,7 +62,11 @@
   },
   "devDependencies": {
     "@opencode/client": "2.2.6",
+    "@opencode/theme": "2.2.6",
+    "@opentui/core": "0.8.1",
+    "@opentui/solid": "0.8.1",
     "@types/node": "22.20.5",
+    "solid-js": "1.9.17",
     "typescript": "5.9.3"
   },
   "publishConfig": {

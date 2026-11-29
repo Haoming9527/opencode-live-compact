@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto"
 import type { Context } from "@opencode/plugin/promise/plugin"
 import type { SessionCompaction, SessionContext, SessionIdle } from "@opencode/plugin/promise/session"
 import type { Config } from "../config.ts"
-import { eligibleResult } from "../engine/eligibility.ts"
+import { eligibleResult, replaceToolText, matchingExitNotice } from "../engine/eligibility.ts"
+import { reportCommand } from "../engine/shell-report.ts"
 import type { EligibleResult } from "../engine/eligibility.ts"
 import { createPlanningDiagnostics, planCuts, scorePlan } from "../engine/planner.ts"
 import type { Candidate } from "../engine/planner.ts"
@@ -11,6 +12,7 @@ import type { Collector } from "../metrics/collector.ts"
 import { hashText } from "../recovery/integrity.ts"
 import type { RecoveryStore } from "../recovery/store.ts"
 import { completedProse, completedRounds, completedTurnTokens, pairKey, proseCandidate, visibleTargets } from "../state/reconciliation.ts"
+import { cutReceipt } from "../metrics/receipt.ts"
 import { contextSize, estimateTokens, suffixSizes, tokensAfterPart } from "./context.ts"
 
 function activeToolMessages(history: Awaited<ReturnType<Context["session"]["context"]>>) {
@@ -27,23 +29,24 @@ type Evidence = {
   input: Finished["input"]
   metadata: Finished["metadata"]
   hash: string
+  hasExitNotice?: boolean
 }
 // Carry eligibility evidence, never executable commands or arbitrary tool metadata.
-// Shell/search eligibility checks only the presence of a string input, not its
-// contents. Empty sentinels preserve that check without duplicating long inputs.
+// Save only the allowlisted reporter invocation shape. Generic shell and search
+// outputs need a string sentinel for the existing replay checks.
 function evidence(candidate: Candidate, hash: string): Evidence {
   const state = candidate.tool.state
   if (state.status !== "completed") throw new Error("Nonterminal evidence")
   const input = candidate.identity.tool === "read"
     ? Object.fromEntries(["path", "offset"].filter(key => key in state.input).map(key => [key, state.input[key]!]))
-    : candidate.identity.tool === "shell" ? { command: "" }
+    : candidate.identity.tool === "shell" ? { command: reportCommand(state.input.command) ?? "" }
     : ["glob", "grep"].includes(candidate.identity.tool) ? { pattern: "" } : {}
   const keys = candidate.identity.tool === "read" ? ["truncated"]
     : candidate.identity.tool === "glob" ? ["count", "truncated"]
     : candidate.identity.tool === "grep" ? ["matches", "truncated"]
     : candidate.identity.tool === "shell" ? ["exit", "signal", "timeout", "status", "shellID", "truncated"] : []
   const metadata = state.metadata ? Object.fromEntries(keys.filter(key => key in state.metadata!).map(key => [key, state.metadata![key]!])) : undefined
-  return { identity: candidate.identity, input, metadata, hash }
+  return { identity: candidate.identity, input, metadata, hash, ...(state.content.length === 2 && { hasExitNotice: true }) }
 }
 
 type Pending = {
@@ -53,10 +56,12 @@ type Pending = {
   prefixHash: string
   rounds: Evidence[][]
   prose: Evidence[]
+  shellExits?: Record<string, number>
   references: string[]
   saved: number
   suffix: number
   planningMs: number
+  primaryOverheadTokens?: number
   strategy?: "spans" | "individual"
 }
 
@@ -69,12 +74,14 @@ function recoverRounds(value: unknown, sessionID: string, visible: ReturnType<ty
     if (entry?.identity?.sessionID !== sessionID) return []
     const { identity, input, metadata, hash } = entry
     const result = visible.get(pairKey(identity.messageID, identity.callID))
-    if (!result || result.name !== identity.tool || hashText(result.text) !== hash) return []
+    if (!result || result.name !== identity.tool || hashText(result.text) !== hash ||
+        (entry.hasExitNotice ? result.exit === undefined || result.exit !== metadata?.exit : result.exit !== undefined)) return []
     return [{
       identity,
       tool: {
         id: identity.callID, name: identity.tool, type: "tool", time: { created: 0 },
-        state: { status: "completed", input, metadata, content: [{ type: "text", text: result.text }] },
+        state: { status: "completed", input, metadata, content: [{ type: "text", text: result.text },
+          ...(result.exit === undefined ? [] : [{ type: "text" as const, text: `Exited with code ${result.exit}` }])] },
       },
     }]
   }))
@@ -148,7 +155,7 @@ export function replacementHooks(ctx: Context, config: Config, store: RecoverySt
         if (match.index <= floor) { counts.beforeCheckpoint++; return [] }
         const source = eligibleResult(candidate)
         if (!source) { counts.unsupported++; return [] }
-        if (source.sourceText !== match.text) { counts.changed++; return [] }
+        if (source.sourceText !== match.text || !matchingExitNotice(candidate, match.exit)) { counts.changed++; return [] }
         counts.eligible++
         const sourceTokens = estimateTokens(source.sourceText)
         counts.sourceTokens += sourceTokens
@@ -204,7 +211,7 @@ export function replacementHooks(ctx: Context, config: Config, store: RecoverySt
         const { identity, tool } = candidate
         const result = visible.get(pairKey(identity.messageID, identity.callID))
         if (!result || result.index <= lastCut || tool.state.status !== "completed" ||
-            eligibleResult(candidate)?.sourceText !== result.text) return []
+            eligibleResult(candidate)?.sourceText !== result.text || !matchingExitNotice(candidate, result.exit)) return []
         return [evidence(candidate, hashText(result.text))]
       }))
       let firstRound = 0
@@ -217,8 +224,13 @@ export function replacementHooks(ctx: Context, config: Config, store: RecoverySt
         if (!source || (candidate !== latestProse && (position === undefined || position <= lastCut))) return []
         return [{ identity: candidate.identity, input: {}, hash: hashText(source.sourceText), metadata: undefined }]
       })
-      const plan: Pending = { id: `msg_${randomUUID().replaceAll("-", "")}`, model: request.model, turn: turn.id,
+      const shellExits = Object.fromEntries(cuts.flatMap(cut => {
+        const exit = visible.get(pairKey(cut.identity.messageID, cut.identity.callID))?.exit
+        return exit === undefined ? [] : [[cut.reference, exit]]
+      }))
+      const plan: Pending = { ...(Object.keys(shellExits).length && { shellExits }), id: `msg_${randomUUID().replaceAll("-", "")}`, model: request.model, turn: turn.id,
         prefixHash: hashText(JSON.stringify(request.messages.slice(0, Math.min(...positions)))),
+        primaryOverheadTokens: total - suffix[0]!,
         references, rounds: tail, prose: keptProse, saved, suffix: rebuilt, strategy: useSpans ? "spans" : "individual",
         planningMs: performance.now() - started }
       await ctx.storage.set(pendingKey(sessionID), JSON.parse(JSON.stringify(plan)))
@@ -275,22 +287,21 @@ export function replacementHooks(ctx: Context, config: Config, store: RecoverySt
         for (const record of records) {
           if (!record || record.identity.tool === "completed_span") return preserve("replacement-record-invalid")
           const match = visible.get(pairKey(record.identity.messageID, record.identity.callID))
-          if (!match || match.name !== record.identity.tool || match.text !== record.original ||
+          if (!match || match.exit !== plan.shellExits?.[record.reference] || match.name !== record.identity.tool || match.text !== record.original ||
               Buffer.byteLength(JSON.stringify(record.checkpoint)) >= Buffer.byteLength(JSON.stringify(match.text))) return preserve("replacement-result-changed")
           replacements.set(match.index, { partIndex: match.partIndex, checkpoint: record.checkpoint })
         }
       }
       if (!spanMessages && hashText(JSON.stringify(event.messages.slice(0, Math.min(...replacements.keys())))) !== plan.prefixHash) return preserve("replacement-prefix-changed")
-      const messages = spanMessages ?? full.map((message: (typeof event.messages)[number], index: number) => {
+      const messages = spanMessages ?? full.map((message, index): typeof message => {
         const replacement = replacements.get(index)
         if (!replacement) return message
         const { partIndex, checkpoint } = replacement
-        return { ...message, content: message.content.map((part, i) => {
-          if (i !== partIndex) return part
-          if (part.type === "text") return { ...part, text: checkpoint }
-          if (part.type === "tool-result") return { ...part, result: { type: "text", value: checkpoint } }
-          return part
-        }) }
+        if (message.role === "assistant") return { ...message, content: message.content.map((part, i) =>
+          i === partIndex && part.type === "text" ? { ...part, text: checkpoint } : part) }
+        if (message.role === "tool") return { ...message, content: message.content.map((part, i) =>
+          i === partIndex ? replaceToolText(part, checkpoint) : part) }
+        return message
       })
       // Recheck authoritative tool states after queueing. Preserve entire active
       // rounds, including calls, reasoning and any partial results.
@@ -305,8 +316,9 @@ export function replacementHooks(ctx: Context, config: Config, store: RecoverySt
           if (JSON.stringify(messages[i]) !== JSON.stringify(original)) return preserve("replacement-active-tool")
         }
       }
+      const receipt = cutReceipt(full, messages, plan.primaryOverheadTokens)
       event.result = { summary: spanMessages ? "Live Compact shortened a completed span." : "Live Compact shortened completed tool results.", native: { messages },
-        metadata: { keepID: null, liveCompact: marker, liveCompactRounds: plan.rounds, liveCompactProse: plan.prose, liveCompactInputID: plan.id } }
+        metadata: { keepID: null, liveCompact: marker, ...(receipt && { liveCompactReceipt: receipt }), liveCompactRounds: plan.rounds, liveCompactProse: plan.prose, liveCompactInputID: plan.id } }
       metrics.report(sessionID, { event: "replacement", count: plan.references.length, strategy: plan.strategy,
         durationMs: plan.planningMs + performance.now() - started, planningMs: plan.planningMs,
         applicationMs: performance.now() - started, estimatedSavedTokens: plan.saved,

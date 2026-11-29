@@ -8,6 +8,8 @@ type Assistant = Extract<History[number], { type: "assistant" }>;
 type Tool = Extract<Assistant["content"][number], { type: "tool" }>;
 type ToolMessage = Extract<SessionContext["messages"][number], { role: "tool" }>;
 
+import { parseShellReport, reportCommand, type ShellReport } from "./shell-report.ts";
+
 export interface Candidate {
   readonly identity: RecoveryIdentity;
   readonly tool: Tool;
@@ -22,6 +24,7 @@ export interface EligibleResult {
   readonly firstEntry: number;
   readonly unit: "lines" | "entries" | "paths";
   readonly observation?: string;
+  readonly report?: ShellReport;
 }
 
 const readHeader = /^Read (file|directory) (.+), (lines|entries) (\d+)-(\d+)$/;
@@ -50,7 +53,14 @@ function protectedPath(path: string): boolean {
 
 function originalText({ identity, tool }: Candidate): string | undefined {
   if (tool.id !== identity.callID || tool.name !== identity.tool || tool.executed === true) return;
-  if (tool.state.status !== "completed" || tool.state.content.length !== 1) return;
+  if (tool.state.status !== "completed") return;
+  if (tool.state.content.length !== 1) {
+    const [output, notice] = tool.state.content;
+    const exit = tool.state.metadata?.exit;
+    if (tool.name !== "shell" || tool.state.content.length !== 2 || output?.type !== "text" || notice?.type !== "text" ||
+        Object.keys(output).length !== 2 || Object.keys(notice).length !== 2 || typeof exit !== "number" ||
+        !Number.isSafeInteger(exit) || exit <= 0 || notice.text !== `Exited with code ${exit}`) return;
+  }
   const item = tool.state.content[0];
   if (item?.type === "text") return item.text;
 }
@@ -122,9 +132,18 @@ function eligibleGrep(tool: Tool, sourceText: string): EligibleResult | undefine
 function eligibleShell(tool: Tool, sourceText: string): EligibleResult | undefined {
   if (tool.state.status !== "completed" || typeof tool.state.input.command !== "string") return;
   const { exit, signal, timeout, status, shellID, truncated } = tool.state.metadata ?? {};
-  if (exit !== 0 || signal !== undefined || timeout === true || shellID !== undefined ||
+  if (typeof exit !== "number" || !Number.isSafeInteger(exit) || signal !== undefined || timeout === true || shellID !== undefined ||
       (status !== undefined && status !== "completed") || truncated !== false) return;
   const entries = sourceText.split("\n");
+  const command = reportCommand(tool.state.input.command);
+  if (command) {
+    const report = parseShellReport(command, sourceText, exit);
+    return report && { sourceText, entries, trailer: [], firstEntry: 1, unit: "lines", report };
+  }
+  // A wrapper, pipe or alternate reporter can mask a failed command. Do not
+  // reinterpret an unrecognized test/compiler run as generic successful output.
+  if (exit !== 0 || /^TAP version \d+/m.test(sourceText) ||
+      /(?:^|[\s;&|"'\\/])(?:node(?:\.exe)?\s+--test\b|tsc(?:\.cmd)?\b)/i.test(tool.state.input.command)) return;
   // A compound command can exit successfully after a failed subcommand.
   if (entries.some(line => /\b(?:error|failed|failure|traceback|exception|fatal|warning|warn|stderr)\b/i.test(line))) return;
   return { sourceText, entries, trailer: [], firstEntry: 1, unit: "lines", observation: "The host recorded exit code 0." };
@@ -147,4 +166,34 @@ export function eligibleResult(candidate: Candidate): EligibleResult | undefined
     case "shell": return eligibleShell(candidate.tool, sourceText);
     case "assistant_text": return eligibleProse(sourceText);
   }
+}
+
+type WireToolResult = ToolMessage["content"][number];
+
+/** The stock host renders nonzero shell output as [original stdout, exit notice]. */
+export function visibleToolText(part: WireToolResult): { text: string; exit?: number } | undefined {
+  const result = part.result;
+  if (result.type === "text" && typeof result.value === "string") return { text: result.value };
+  if (part.name !== "shell" || result.type !== "content" || result.value.length !== 2) return;
+  const [output, notice] = result.value;
+  if (output?.type !== "text" || notice?.type !== "text" ||
+      Object.keys(output).length !== 2 || Object.keys(notice).length !== 2) return;
+  const match = /^Exited with code ([1-9]\d*)$/.exec(notice.text);
+  if (!match || !Number.isSafeInteger(Number(match[1]))) return;
+  return { text: output.text, exit: Number(match[1]) };
+}
+
+export function replaceToolText(part: WireToolResult, text: string): WireToolResult {
+  const result = part.result;
+  if (result.type === "content") {
+    return { ...part, result: { ...result, value: result.value.map((item, i) =>
+      i === 0 && item.type === "text" ? { ...item, text } : item) } };
+  }
+  return { ...part, result: { ...result, type: "text", value: text } };
+}
+
+export function matchingExitNotice(candidate: Candidate, visibleExit: number | undefined) {
+  const state = candidate.tool.state;
+  if (state.status !== "completed") return false;
+  return state.content.length === 2 ? visibleExit !== undefined && visibleExit === state.metadata?.exit : visibleExit === undefined;
 }

@@ -1,7 +1,7 @@
 import type { Context } from "@opencode/plugin/promise/plugin"
 import type { SessionContext } from "@opencode/plugin/promise/session"
 import type { Candidate } from "../engine/planner.ts"
-import { canRewriteToolResult } from "../engine/eligibility.ts"
+import { canRewriteToolResult, visibleToolText } from "../engine/eligibility.ts"
 import { recoveryReferences } from "../recovery/integrity.ts"
 import type { RecoveryPlan } from "../recovery/store.ts"
 
@@ -16,7 +16,7 @@ export const pairKey = (messageID: string, callID: string) => JSON.stringify([me
 
 export function visibleResults(messages: readonly Message[]) {
   const calls = new Map<string, { messageID: string; name: string } | undefined>()
-  const results = new Map<string, { index: number; message: ToolMessage; part: ToolResult; text: string }>()
+  const results = new Map<string, { index: number; message: ToolMessage; part: ToolResult; text: string; exit?: number }>()
   const seenResults = new Set<string>()
   for (const [index, message] of messages.entries()) {
     if (message.role === "assistant" && message.id) {
@@ -34,12 +34,10 @@ export function visibleResults(messages: readonly Message[]) {
       else if (
         message.content.length === 1 &&
         part.name === call.name &&
-        canRewriteToolResult(message, part) &&
-        typeof part.result === "object" && part.result !== null &&
-        "type" in part.result && part.result.type === "text" &&
-        "value" in part.result && typeof part.result.value === "string"
+        canRewriteToolResult(message, part)
       ) {
-        results.set(key, { index, message, part, text: part.result.value })
+        const value = visibleToolText(part)
+        if (value) results.set(key, { index, message, part, ...value })
       }
       seenResults.add(key)
     }
@@ -108,9 +106,9 @@ export function proseCandidate(step: Assistant, sessionID: string): Candidate | 
 }
 
 export function visibleTargets(messages: readonly Message[]) {
-  const targets = new Map<string, { index: number; partIndex: number; name: string; text: string }>()
+  const targets = new Map<string, { index: number; partIndex: number; name: string; text: string; exit?: number }>()
   for (const [key, result] of visibleResults(messages)) {
-    targets.set(key, { index: result.index, partIndex: 0, name: result.part.name, text: result.text })
+    targets.set(key, { index: result.index, partIndex: 0, name: result.part.name, text: result.text, exit: result.exit })
   }
   for (const [index, message] of messages.entries()) {
     if (message.role !== "assistant" || !message.id ||

@@ -121,6 +121,12 @@ async function scriptedProvider(span = false, reads = 5, reasoning = false) {
           break;
         }
       }
+      if (stage === 22 || stage === 24) {
+        for (const [id, command] of [["call_tap", "node --test --test-reporter=tap sample.mjs"],
+          ["call_tsc", "tsc --pretty false --listFiles -p tsconfig.json"]] as const) {
+          if ((stage === 22 ? id === "call_tap" : id === "call_tsc") && !result(request, id)) { call = { id, name: "shell", input: { command, description: "Run offline report fixture" } }; break; }
+        }
+      }
       if (stage === 21 && !result(request, "call_lc_status")) {
         call = { id: "call_lc_status", name: "live_compact_status", input: {} };
       }
@@ -290,6 +296,13 @@ test("stock OpenCode 2.2.6 applies completed-turn cuts, recalls originals and re
     const durable = transcript.find((item) => item.type === "compaction");
     assert.ok(durable?.type === "compaction" && durable.status === "completed");
     assert.equal(durable.metadata?.liveCompact, "replacement-v1");
+    const receipt = durable.metadata?.liveCompactReceipt;
+    assert.ok(receipt && typeof receipt === "object" && !Array.isArray(receipt));
+    assert.equal(receipt.version, 1);
+    assert.ok(typeof receipt.beforeTokens === "number" && typeof receipt.afterTokens === "number" &&
+      receipt.beforeTokens > receipt.afterTokens && receipt.afterTokens > 0);
+    assert.ok(receipt.items && typeof receipt.items === "object" && !Array.isArray(receipt.items) &&
+      typeof receipt.items.read === "number" && receipt.items.read > 0);
     assert.ok(Array.isArray(durable.native?.messages));
     // A round protected at the first cut becomes eligible after another tool round.
     assert.match(JSON.stringify(durable.native.messages.find((message) =>
@@ -874,4 +887,44 @@ test("stock OpenCode can persist an idle replacement window without a model call
     await host?.close();
     await provider.close();
   }
+});
+
+test("stock OpenCode shell produces recoverable Node and TypeScript failure cards", { timeout: 75_000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), "lc-shell-reports-"));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+  const provider = await scriptedProvider();
+  const directory = join(root, "workspace");
+  const signal = AbortSignal.any([t.signal, AbortSignal.timeout(65_000)]);
+  let host: Awaited<ReturnType<typeof startOpenCode>> | undefined;
+  try {
+    await writePluginFixture(root, directory, provider.baseURL, false, 0, { protectedToolRounds: 0, minimumContextTokens: 1 });
+    await writeFile(join(directory, "sample.mjs"), [
+      "import {test} from 'node:test';",
+      "for (let i=0;i<42;i++) test('unit '+i,()=>{});",
+      "test('broken sample',()=>{throw new Error('preserve this failure')});",
+    ].join("\n"));
+    await writeFile(join(directory, "source.ts"), "export const first: string = 12;");
+    await writeFile(join(directory, "tsconfig.json"), JSON.stringify({ compilerOptions: { target: "esnext", types: [] }, files: ["source.ts"] }));
+    host = await startOpenCode({ directory, profile: join(root, "profile"), signal, offline: true,
+      toolPaths: [fileURLToPath(new URL("../node_modules/.bin", import.meta.url))] });
+    await waitForModel(host.client, signal);
+    for (const [stage, id, expected] of [[22, "call_tap", "preserve this failure"], [24, "call_tsc", "source.ts(1,14): error TS2322"]] as const) {
+      const session = await host.client.session.create({ title: "Shell reports", model: { providerID: "local", id: "fixture" },
+        permissions: [{ action: "shell", resource: "*", effect: "allow" }] }, { signal });
+      assert.equal((await prompt(host.client, session.id, stage, signal)).outcome, "succeeded");
+      assert.deepEqual(provider.errors, []);
+      const original = provider.requests.get(stage)!.at(-1)!;
+      assert.equal((await prompt(host.client, session.id, stage+1, signal)).outcome, "succeeded");
+      const next = provider.requests.get(stage+1)![0]!;
+      const before = contentText(result(original, id))!, after = contentText(result(next, id))!;
+      const details = JSON.stringify({ id, first: before?.slice(0, 100), last: before?.slice(-100), after: after?.slice(0, 250) });
+      assert.ok(before?.includes(expected), details);
+      const exit = /Exited with code ([12])$/.exec(before)?.[1];
+      assert.ok(exit && (id === "call_tsc" || exit === "1"), details);
+      assert.ok(after?.endsWith("Exited with code " + exit), details);
+      assert.ok(after?.includes("Host exit " + exit) && after.includes(expected) && after.length < before.length, details);
+      assert.match(after, /live_compact_recall/);
+    }
+    assert.equal(provider.compactionRequests.length, 0);
+  } finally { await host?.close(); await provider.close(); }
 });

@@ -3,7 +3,7 @@ import { hashText, recoveryReference } from "../recovery/integrity.ts"
 import { tokensAfterPart } from "../hooks/context.ts"
 import type { PreserveInput, RecoveryRecord } from "../recovery/store.ts"
 import type { EligibleResult } from "./eligibility.ts"
-import { canRewriteToolResult, eligibleResult } from "./eligibility.ts"
+import { canRewriteToolResult, eligibleResult, visibleToolText, replaceToolText, matchingExitNotice } from "./eligibility.ts"
 import type { Candidate, PlannerOptions } from "./planner.ts"
 import { recordPlanEvaluation, scorePlan } from "./planner.ts"
 import { spanMarker, isSpanCheckpoint } from "./checkpoint.ts"
@@ -11,7 +11,7 @@ export { spanMarker, isSpanCheckpoint } from "./checkpoint.ts"
 
 type Message = SessionContext["messages"][number]
 type IndexedCandidate = Candidate & { index: number }
-type Target = { index: number; partIndex: number; messageID: string; callID: string; tool: string; text: string }
+type Target = { index: number; partIndex: number; messageID: string; callID: string; tool: string; text: string; exit?: number }
 type Unit = { start: number; end: number; targets: Target[] }
 type Replacement = { messageOffset: number; partIndex: number; text: string }
 type Recipe = { version: 1; replacements: Replacement[] }
@@ -28,7 +28,7 @@ function hasProviderMetadata(value: object) {
 
 function checkpointed(message: Message) {
   return message.content.some(part => {
-    const text = "text" in part ? part.text : part.type === "tool-result" && part.result.type === "text" ? part.result.value : undefined
+    const text = "text" in part ? part.text : part.type === "tool-result" ? visibleToolText(part)?.text : undefined
     return typeof text === "string" && (isSpanCheckpoint(text) || text.includes("[Live Compact omitted "))
   })
 }
@@ -74,9 +74,9 @@ function units(messages: readonly Message[], selectedMessageIDs: ReadonlySet<str
         const call = pending.get(part.id)
         if (!call || call.name !== part.name || part.providerExecuted) { valid = false; break }
         pending.delete(part.id)
-        if (supportedTools.has(part.name) && part.result.type === "text" && typeof part.result.value === "string" &&
-            canRewriteToolResult(resultMessage, part)) {
-          targets.push({ index: end, partIndex, messageID: message.id, callID: part.id, tool: part.name, text: part.result.value })
+        const wire = visibleToolText(part)
+        if (wire && supportedTools.has(part.name) && canRewriteToolResult(resultMessage, part)) {
+          targets.push({ index: end, partIndex, messageID: message.id, callID: part.id, tool: part.name, ...wire })
         }
       }
       if (!valid) break
@@ -97,6 +97,7 @@ function excerpt(text: string) {
 }
 
 function checkpointEntry(result: EligibleResult) {
+  if (result.report) return result.report.text
   const description = result.header ? excerpt(result.header) :
     result.observation ?? `Tool output with ${result.entries.length} ${result.unit}.`
   const first = result.entries[0], last = result.entries.at(-1)
@@ -128,7 +129,7 @@ export function planSpans(sessionID: string, messages: readonly Message[], avail
       if (candidate?.identity.sessionID !== sessionID || candidate.identity.messageID !== target.messageID ||
           candidate.identity.tool !== target.tool) return []
       const result = options.eligibleResults?.get(candidate) ?? eligibleResult(candidate)
-      if (!result || result.sourceText !== target.text) return []
+      if (!result || result.sourceText !== target.text || !matchingExitNotice(candidate, target.exit)) return []
       matched = true
       const entry = checkpointEntry(result)
       const rendered = checkpointHeading(placeholderReference) + "\n" + entry
@@ -273,7 +274,7 @@ function preservedMessages(messages: readonly Message[], record: RecoveryRecord,
     }) }
     if (message.role === "tool") return { ...message, content: message.content.map((part, index) => {
       const text = editsForMessage.get(index)
-      return text !== undefined && part.result.type === "text" ? { ...part, result: { ...part.result, value: text } } : part
+      return text === undefined ? part : replaceToolText(part, text)
     }) }
     return message
   })

@@ -378,3 +378,32 @@ test("carried shell evidence drops large commands and metadata but still replans
   const second = await f.apply(restarted, next, 2)
   assert.notDeepEqual((second.native!.messages as Message[])[4], result)
 })
+
+test("verified compiler diagnostics stay eligible across replay without retaining arbitrary commands", async () => {
+  const f = fixture(false)
+  const entry = f.history().find(entry => entry.id === "msg_retained")!
+  assert.equal(entry.type, "assistant")
+  const tool = entry.content[0]!
+  assert.equal(tool.type, "tool")
+  const command = "tsc --pretty false --listFiles --noEmit -p tsconfig.json"
+  const diagnostic = "src/main.ts(3,5): error TS2304: Cannot find name '雪'."
+  const output = [diagnostic, ...Array.from({ length: 160 }, (_, i) => `/work/node_modules/example/src/long/path/file-${i}.d.ts`)].join("\n")
+  Object.assign(tool, { name: "shell", state: { status: "completed", input: { command },
+    content: [{ type: "text", text: output }], metadata: { exit: 1, truncated: false } } })
+  const call = f.messages[3]!, result = f.messages[4]!
+  Object.assign(call.content[0]!, { name: "shell", input: { command } })
+  Object.assign(result.content[0]!, { name: "shell", result: { type: "text", value: output } })
+  const hooks = f.makeHooks()
+  hooks.context(f.request(f.messages))
+  await hooks.idle({ sessionID, background: [] })
+  const first = await f.apply(hooks, f.messages, 1)
+  assert.ok(!JSON.stringify(first.metadata).includes(command))
+  const next = f.resume(first), restarted = f.makeHooks()
+  restarted.context(f.request(next))
+  await restarted.idle({ sessionID, background: [] })
+  assert.equal(f.queued.length, 2)
+  const second = await f.apply(restarted, next, 2)
+  const rendered = JSON.stringify((second.native!.messages as Message[])[4]!)
+  assert.ok(rendered.includes(diagnostic) && rendered.includes("TypeScript reported 1 diagnostic"))
+  assert.ok(!rendered.includes("/work/node_modules/example"))
+})
